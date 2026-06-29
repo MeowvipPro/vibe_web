@@ -1,0 +1,25 @@
+# Secrets
+.env
+**/.env
+
+# Python
+**/__pycache__/
+*.py[cod]
+*.sqlite3
+.venv/
+venv/
+
+# Node / frontend
+node_modules/
+dist/
+
+# Uploaded media / local data
+media/
+**/media/
+data/
+
+# Local agent / editor state
+.claude/
+
+# Misc
+.DS_Store

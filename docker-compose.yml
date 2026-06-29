@@ -1,0 +1,57 @@
+# AI Portal — v1 production stack
+# frontend (nginx, serves built SPA + reverse-proxies /api and /media)
+#   → http://localhost:8080
+# backend (gunicorn, Django + DRF, auto-migrate + seed on boot)
+#   → internal only, reached via the frontend proxy
+# minio (optional object storage) — comment out to use local filesystem media
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      - DJANGO_SETTINGS_MODULE=config.settings
+      - SQLITE_PATH=/app/data/db.sqlite3
+    volumes:
+      - media:/app/media
+      - db:/app/data
+    expose:
+      - "8000"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  # Optional S3-compatible object storage.
+  # Set MINIO_* in backend/.env to use it; otherwise media falls back to the
+  # local "media" volume above and this service can stay stopped.
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio:/data
+    restart: unless-stopped
+    profiles:
+      - storage
+
+volumes:
+  media:
+  db:
+  minio:
