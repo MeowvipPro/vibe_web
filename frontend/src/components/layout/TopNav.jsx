@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { useLocation } from 'react-router-dom'
-import { Bell, Search, ChevronDown, LogOut, User, HelpCircle } from 'lucide-react'
+import { Bell, Search, ChevronDown, LogOut, User, HelpCircle, Sun, Moon } from 'lucide-react'
 
 const PAGE_TITLES = {
   '/': 'Dashboard',
@@ -18,6 +18,16 @@ export default function TopNav() {
   const location = useLocation()
   const [showUser, setShowUser] = useState(false)
   const [showNotif, setShowNotif] = useState(false)
+  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'dark')
+
+  useEffect(() => {
+    const root = document.documentElement
+    root.classList.toggle('light', theme === 'light')
+    root.classList.toggle('dark', theme !== 'light')
+    localStorage.setItem('theme', theme)
+  }, [theme])
+
+  const toggleTheme = () => setTheme(t => (t === 'light' ? 'dark' : 'light'))
 
   const basePath = '/' + location.pathname.split('/')[1]
   const title = PAGE_TITLES[basePath] || 'AI Portal'
@@ -39,6 +49,17 @@ export default function TopNav() {
         />
         <kbd className="absolute right-3 text-xs text-gray-600 font-mono">⌘K</kbd>
       </div>
+
+      {/* Theme toggle */}
+      <button
+        onClick={toggleTheme}
+        title={theme === 'light' ? 'Switch to dark' : 'Switch to light'}
+        className="w-9 h-9 rounded-lg bg-gray-800 border border-gray-700/50 flex items-center justify-center text-gray-400 hover:text-white hover:bg-gray-700 transition-all"
+      >
+        {theme === 'light'
+          ? <Moon className="w-4 h-4" />
+          : <Sun className="w-4 h-4" />}
+      </button>
 
       {/* Notifications */}
       <div className="relative">

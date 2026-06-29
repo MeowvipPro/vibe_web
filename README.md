@@ -73,6 +73,10 @@ fill in only what you need.
 | `MINIO_SECURE` | Use HTTPS to MinIO | `false` |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL` | LLM tracing | Tracing skipped |
 | `SQLITE_PATH` | SQLite DB location | `db.sqlite3` (containers: `/app/data`) |
+| `ANTHROPIC_API_KEY` | Enables autonomous ticket runs | Runs end `Failed` with a clear message |
+| `TICKET_SANDBOX_REPO` | Repo the agent clones per run | This repo |
+| `TICKET_SANDBOX_ROOT` | Where per-run sandboxes live | `backend/sandboxes/` (gitignored) |
+| `TICKET_AGENT_MODEL` / `TICKET_MAX_TURNS` / `TICKET_RUN_TIMEOUT` | Agent model + guardrails | `claude-sonnet-4-6` / `30` / `1800` |
 
 ---
 
@@ -85,6 +89,7 @@ fill in only what you need.
 | `/knowledge` | Knowledge Base | **Real upload, document versions, text extraction, chunking, RAG retrieval** |
 | `/datasets` | Datasets | **Collect from docs/chats, human labeling, immutable version snapshots** |
 | `/llmops` | LLMOps | **Prompt registry: create/edit, immutable versions, diff, activate/rollback** |
+| `/tickets` | Tickets | **Jira-like board; approving a ticket runs an autonomous Claude agent in an isolated sandbox** |
 | `/projects` · `/models` · `/services` · `/monitoring` · `/users` · `/settings` | — | UI demos |
 
 ### Knowledge / RAG
@@ -107,6 +112,38 @@ Conversations persist server-side. The assistant extracts facts you mention and
 Every save is a new immutable version. View the version timeline, **diff** any
 two versions, and **activate / rollback** to any version.
 
+### Tickets — autonomous Claude agent
+A Jira-like board (`Open → Approved → In Progress → In Review → Done`). Raise a
+ticket describing the work; when you **Approve** it, a background worker drives
+the **Claude Agent SDK** to do the work in an **isolated, throwaway clone** of a
+target repo. The produced **git diff + summary** land on the ticket (status
+`Review`) for a human to inspect — **never auto-merged**. Live agent output
+streams into the ticket's run detail.
+
+The agent runs directly on the host (no extra container). Prerequisites for
+real execution:
+
+```bash
+pip install claude-agent-sdk            # already in requirements.txt
+npm i -g @anthropic-ai/claude-code      # Node 18+; the Python SDK drives this CLI
+# set ANTHROPIC_API_KEY in backend/.env (see .env.example)
+```
+
+Run the board:
+
+```bash
+cd backend
+python manage.py migrate
+python manage.py seed_tickets           # optional demo tickets
+python manage.py runserver              # terminal A
+python manage.py run_ticket_worker      # terminal B — claims approved runs
+```
+
+**Without `ANTHROPIC_API_KEY` the board still works** — runs simply end `Failed`
+with a clear message (consistent with the MinIO/Langfuse fallback philosophy).
+Guardrails: human approval gate, sandbox isolation, `TICKET_MAX_TURNS` +
+`TICKET_RUN_TIMEOUT` bounds, and no auto-merge.
+
 ---
 
 ## API Endpoints (all DB-backed unless noted)
@@ -124,6 +161,10 @@ GET/PUT/DELETE /api/playground/conversations/<id>/
 GET/POST /api/datasets/                                  GET/PUT/DELETE /api/datasets/<id>/
 POST   /api/datasets/<id>/records/                       PUT/DELETE /api/datasets/<id>/records/<rec>/
 POST   /api/datasets/<id>/snapshot/                      POST /api/datasets/<id>/collect/
+GET/POST /api/tickets/                                   GET/PUT/DELETE /api/tickets/<id>/
+POST   /api/tickets/<id>/approve/                        POST /api/tickets/<id>/cancel/
+POST   /api/tickets/<id>/comments/                       POST /api/tickets/<id>/runs/
+GET    /api/tickets/<id>/runs/<run_id>/                  # polled for live log + diff
 # Illustrative (mock JSON): /dashboard /projects /models /users /services
 # /monitoring /settings /traces /guardrails /assistants /automation /llmops ...
 ```

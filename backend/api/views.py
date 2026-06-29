@@ -788,6 +788,278 @@ def dataset_collect(request, ds_id):
 
 
 # ---------------------------------------------------------------------------
+# Tickets — a Jira-like board where approving a ticket queues an autonomous
+# Claude agent run (executed by the run_ticket_worker management command).
+# ---------------------------------------------------------------------------
+def _serialize_run(r, with_log=False):
+    data = {
+        "id": r.id,
+        "run_number": r.run_number,
+        "status": r.status,
+        "engine": r.engine,
+        "model": r.model,
+        "base_repo": r.base_repo,
+        "workspace_path": r.workspace_path,
+        "result_summary": r.result_summary,
+        "files_changed": r.files_changed,
+        "num_turns": r.num_turns,
+        "error": r.error,
+        "duration_ms": r.duration_ms,
+        "created_at": _iso(r.created_at),
+        "started_at": _iso(r.started_at),
+        "finished_at": _iso(r.finished_at),
+    }
+    if with_log:
+        data["prompt"] = r.prompt
+        data["log"] = r.log
+        data["diff"] = r.diff
+        data["commands_run"] = r.commands_run
+    return data
+
+
+def _serialize_comment(c):
+    return {
+        "id": c.id,
+        "author": c.author,
+        "body": c.body,
+        "created_at": _iso(c.created_at),
+    }
+
+
+def _detect_repo():
+    """Inspect the configured sandbox repo and return (name, path, branch).
+
+    Used so a raised ticket records which repo the agent will actually work in
+    (the agent clones settings.TICKET_SANDBOX_REPO into a throwaway sandbox).
+    Falls back to the directory basename when there is no git remote.
+    """
+    import os
+    import subprocess
+    from django.conf import settings
+
+    path = settings.TICKET_SANDBOX_REPO
+    name, branch = "", ""
+    try:
+        out = subprocess.run(["git", "-C", path, "remote", "get-url", "origin"],
+                             capture_output=True, text=True, timeout=5)
+        url = (out.stdout or "").strip()
+        if url:
+            tail = url.rstrip("/").rsplit("/", 1)[-1]
+            name = tail[:-4] if tail.endswith(".git") else tail
+    except Exception:
+        pass
+    if not name:
+        name = os.path.basename(os.path.normpath(path)) or path
+    try:
+        out = subprocess.run(["git", "-C", path, "rev-parse", "--abbrev-ref", "HEAD"],
+                             capture_output=True, text=True, timeout=5)
+        branch = (out.stdout or "").strip()
+    except Exception:
+        pass
+    return name, path, branch
+
+
+def _serialize_ticket(t, with_detail=False):
+    latest = t.latest_run
+    data = {
+        "id": t.id,
+        "title": t.title,
+        "description": t.description,
+        "project": t.project,
+        "repo": t.repo,
+        "type": t.type,
+        "priority": t.priority,
+        "status": t.status,
+        "reporter": t.reporter,
+        "assignee": t.assignee,
+        "labels": t.labels,
+        "auto_run": t.auto_run,
+        "approved_by": t.approved_by,
+        "approved_at": _iso(t.approved_at),
+        "comment_count": t.comment_count,
+        "run_count": t.run_count,
+        "latest_run": _serialize_run(latest) if latest else None,
+        "created_at": _iso(t.created_at),
+        "updated_at": _iso(t.updated_at),
+    }
+    if with_detail:
+        data["comments"] = [_serialize_comment(c) for c in t.comments.all()]
+        data["runs"] = [_serialize_run(r) for r in t.runs.all()]
+    return data
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def tickets(request):
+    from .models import Ticket
+
+    if request.method == "GET":
+        qs = Ticket.objects.all()
+        status = request.GET.get("status")
+        if status:
+            qs = qs.filter(status=status)
+        return JsonResponse({"tickets": [_serialize_ticket(t) for t in qs]})
+
+    data = json.loads(request.body or "{}")
+    title = (data.get("title") or "").strip()
+    if not title:
+        return JsonResponse({"error": "title is required"}, status=400)
+
+    labels = data.get("labels") or []
+    if isinstance(labels, str):
+        labels = [s.strip() for s in labels.split(",") if s.strip()]
+
+    # Record which repo the agent will operate on (caller may override).
+    repo = (data.get("repo") or "").strip() or _detect_repo()[0]
+
+    t = Ticket.objects.create(
+        title=title,
+        description=data.get("description", ""),
+        project=(data.get("project") or "").strip(),
+        repo=repo,
+        type=data.get("type", "Task"),
+        priority=data.get("priority", "Medium"),
+        reporter=data.get("reporter", "Alex Johnson"),
+        labels=labels,
+        auto_run=bool(data.get("auto_run", True)),
+    )
+    return JsonResponse(_serialize_ticket(t, with_detail=True), status=201)
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def ticket_meta(request):
+    """Expose the current target repo so the raise form can show it up front."""
+    name, path, branch = _detect_repo()
+    return JsonResponse({"repo": name, "repo_path": path, "branch": branch})
+
+
+@csrf_exempt
+@require_http_methods(["GET", "PUT", "DELETE"])
+def ticket_detail(request, ticket_id):
+    from .models import Ticket
+
+    try:
+        t = Ticket.objects.get(id=ticket_id)
+    except Ticket.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    if request.method == "GET":
+        return JsonResponse(_serialize_ticket(t, with_detail=True))
+
+    if request.method == "PUT":
+        data = json.loads(request.body or "{}")
+        for field in ("title", "description", "project", "repo", "type", "priority",
+                      "status", "assignee", "labels", "auto_run"):
+            if field in data:
+                setattr(t, field, data[field])
+        t.save()
+        return JsonResponse(_serialize_ticket(t, with_detail=True))
+
+    t.delete()
+    return JsonResponse({"deleted": True})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def ticket_approve(request, ticket_id):
+    """Approve a ticket and (if auto_run) queue an agent run."""
+    from .models import Ticket, TicketRun
+    from django.utils import timezone
+
+    try:
+        t = Ticket.objects.get(id=ticket_id)
+    except Ticket.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    data = json.loads(request.body or "{}")
+    t.approved_by = data.get("approved_by", "Alex Johnson")
+    t.approved_at = timezone.now()
+    t.status = "Approved"
+    t.save()
+
+    run = None
+    if t.auto_run:
+        latest = t.runs.order_by("-run_number").first()
+        next_number = (latest.run_number if latest else 0) + 1
+        run = TicketRun.objects.create(ticket=t, run_number=next_number, status="Queued")
+
+    payload = _serialize_ticket(t, with_detail=True)
+    payload["queued_run"] = _serialize_run(run) if run else None
+    return JsonResponse(payload, status=201)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def ticket_runs(request, ticket_id):
+    """Manually (re)queue an agent run for a ticket."""
+    from .models import Ticket, TicketRun
+
+    try:
+        t = Ticket.objects.get(id=ticket_id)
+    except Ticket.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    latest = t.runs.order_by("-run_number").first()
+    next_number = (latest.run_number if latest else 0) + 1
+    run = TicketRun.objects.create(ticket=t, run_number=next_number, status="Queued")
+    if t.status not in ("Running",):
+        t.status = "Approved"
+        t.save(update_fields=["status", "updated_at"])
+    return JsonResponse(_serialize_run(run, with_log=True), status=201)
+
+
+@require_http_methods(["GET"])
+def ticket_run_detail(request, ticket_id, run_id):
+    """Run detail with full log + diff (polled by the UI while Running)."""
+    from .models import TicketRun
+
+    try:
+        r = TicketRun.objects.get(id=run_id, ticket_id=ticket_id)
+    except TicketRun.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+    return JsonResponse(_serialize_run(r, with_log=True))
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def ticket_comments(request, ticket_id):
+    from .models import Ticket, TicketComment
+
+    try:
+        t = Ticket.objects.get(id=ticket_id)
+    except Ticket.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    data = json.loads(request.body or "{}")
+    body = (data.get("body") or "").strip()
+    if not body:
+        return JsonResponse({"error": "body is required"}, status=400)
+    c = TicketComment.objects.create(
+        ticket=t, author=data.get("author", "Alex Johnson"), body=body,
+    )
+    t.save(update_fields=["updated_at"])
+    return JsonResponse(_serialize_comment(c), status=201)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def ticket_cancel(request, ticket_id):
+    from .models import Ticket
+
+    try:
+        t = Ticket.objects.get(id=ticket_id)
+    except Ticket.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    # Cancel any queued (not-yet-claimed) runs.
+    t.runs.filter(status="Queued").update(status="Cancelled")
+    t.status = "Cancelled"
+    t.save(update_fields=["status", "updated_at"])
+    return JsonResponse(_serialize_ticket(t, with_detail=True))
+
+
+# ---------------------------------------------------------------------------
 # In-app Tracing — fetch REAL traces from Langfuse and render them in our own
 # UI (no redirect to the Langfuse dashboard). The secret key stays server-side.
 # ---------------------------------------------------------------------------
@@ -1003,13 +1275,16 @@ def guardrails(request):
     })
 
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def guardrails_check(request):
-    data = json.loads(request.body or '{}')
-    text = data.get("text", "")
+def _run_guardrails(text, enabled=None):
+    """Screen ``text`` against the enabled guardrails. Worker-callable (no HTTP).
+
+    Returns ``{verdict, rails, triggered_count, redacted_text}`` — used by both
+    ``guardrails_check`` and ``workflow_runner`` so screening behaves identically.
+    """
+    text = text or ""
     low = text.lower()
-    enabled = _enabled_ids()
+    if enabled is None:
+        enabled = _enabled_ids()
 
     results = []
     redacted = text
@@ -1071,12 +1346,19 @@ def guardrails_check(request):
     else:
         verdict = "allowed"
 
-    return JsonResponse({
+    return {
         "verdict": verdict,
         "rails": results,
         "triggered_count": len(triggered),
         "redacted_text": redacted,
-    })
+    }
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def guardrails_check(request):
+    data = json.loads(request.body or '{}')
+    return JsonResponse(_run_guardrails(data.get("text", "")))
 
 
 # 1. assistants
@@ -1103,23 +1385,319 @@ def assistants(request):
     })
 
 
-# 2. automation
+# ---------------------------------------------------------------------------
+# 2. Automation — business-user-configurable workflows + AI workflow builder.
+# Backed by the Workflow / WorkflowRun models (real persistence + metrics).
+# The AI builder uses Anthropic when ANTHROPIC_API_KEY is set, otherwise a
+# deterministic heuristic so the feature still works without a key.
+# ---------------------------------------------------------------------------
+
+# The palette of step types a workflow can be built from (drives the UI picker).
+STEP_LIBRARY = [
+    {"type": "trigger",     "label": "Trigger / Start"},
+    {"type": "fetch",       "label": "Fetch data"},
+    {"type": "ai",          "label": "AI step (extract / classify / summarize)"},
+    {"type": "condition",   "label": "Condition / branch"},
+    {"type": "approval",    "label": "Human approval"},
+    {"type": "notify",      "label": "Send notification"},
+    {"type": "integration", "label": "Call integration (n8n / Airflow / API)"},
+    {"type": "update",      "label": "Update record"},
+]
+
+_ALLOWED_STEP_TYPES = {s["type"] for s in STEP_LIBRARY}
+_ALLOWED_TRIGGERS = {"Manual", "Webhook", "Schedule", "Event"}
+
+# Graph layout constants (LangGraph-style node->node canvas).
+_NODE_X = 60       # default x for an auto-laid-out (single-column) chain
+_NODE_DY = 110     # vertical gap between auto-laid-out nodes
+_NODE_Y0 = 40
+
+
+def _steps_to_graph(steps):
+    """Build a LangGraph-style node+edge chain from a linear list of steps.
+
+    Each step becomes a node; consecutive steps are joined by a directed edge.
+    Used for seeded/legacy/heuristic workflows that only have ``steps``.
+    """
+    nodes, edges = [], []
+    prev = None
+    for i, s in enumerate(steps or [], 1):
+        nid = f"n{i}"
+        nodes.append({
+            "id": nid,
+            "type": s.get("type", "ai"),
+            "name": s.get("name") or s.get("type") or f"Step {i}",
+            "config": s.get("config") if isinstance(s.get("config"), dict) else {},
+            "x": _NODE_X,
+            "y": _NODE_Y0 + (i - 1) * _NODE_DY,
+        })
+        if prev:
+            edges.append({"id": f"{prev}-{nid}", "source": prev, "target": nid, "label": ""})
+        prev = nid
+    return nodes, edges
+
+
+def _graph_to_steps(nodes, edges):
+    """Flatten a node graph into an ordered step list by walking edges from the
+    trigger/root node. Falls back to node declaration order on cycles/branches."""
+    nodes = nodes or []
+    if not nodes:
+        return []
+    by_id = {n.get("id"): n for n in nodes if n.get("id")}
+    indeg = {nid: 0 for nid in by_id}
+    adj = {nid: [] for nid in by_id}
+    for e in edges or []:
+        s, t = e.get("source"), e.get("target")
+        if s in by_id and t in by_id:
+            adj[s].append(t)
+            indeg[t] += 1
+    # roots: a trigger node or any node with no incoming edge
+    roots = [n["id"] for n in nodes if n.get("type") == "trigger"]
+    roots += [nid for nid in by_id if indeg[nid] == 0 and nid not in roots]
+    if not roots:
+        roots = [nodes[0]["id"]]
+    order, seen = [], set()
+    stack = list(dict.fromkeys(roots))
+    while stack:
+        nid = stack.pop(0)
+        if nid in seen:
+            continue
+        seen.add(nid)
+        order.append(nid)
+        for t in adj.get(nid, []):
+            if t not in seen:
+                stack.append(t)
+    for n in nodes:  # append anything unreachable, preserving order
+        if n["id"] not in seen:
+            order.append(n["id"])
+    steps = []
+    for nid in order:
+        n = by_id.get(nid, {})
+        steps.append({"name": n.get("name", nid), "type": n.get("type", "ai"),
+                      "config": n.get("config") or {}})
+    return steps
+
+
+def _sanitize_nodes(nodes):
+    """Coerce client-supplied nodes into a safe, well-formed list."""
+    out, seen = [], set()
+    for i, n in enumerate(nodes or [], 1):
+        if not isinstance(n, dict):
+            continue
+        nid = str(n.get("id") or f"n{i}")
+        while nid in seen:
+            nid = f"{nid}_{i}"
+        seen.add(nid)
+        ntype = n.get("type") if n.get("type") in _ALLOWED_STEP_TYPES else "ai"
+        try:
+            x = float(n.get("x", _NODE_X))
+            y = float(n.get("y", _NODE_Y0 + (i - 1) * _NODE_DY))
+        except (TypeError, ValueError):
+            x, y = _NODE_X, _NODE_Y0 + (i - 1) * _NODE_DY
+        out.append({
+            "id": nid,
+            "type": ntype,
+            "name": (str(n.get("name") or ntype.title()))[:120],
+            "config": n.get("config") if isinstance(n.get("config"), dict) else {},
+            "x": x, "y": y,
+        })
+    return out
+
+
+def _sanitize_edges(edges, nodes):
+    """Keep only edges whose endpoints exist; drop self-loops and dupes."""
+    ids = {n["id"] for n in (nodes or [])}
+    out, seen = [], set()
+    for i, e in enumerate(edges or [], 1):
+        if not isinstance(e, dict):
+            continue
+        s, t = str(e.get("source") or ""), str(e.get("target") or "")
+        if s not in ids or t not in ids or s == t:
+            continue
+        key = (s, t)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"id": str(e.get("id") or f"{s}-{t}"), "source": s,
+                    "target": t, "label": (str(e.get("label") or ""))[:60]})
+    return out
+
+
+def _humanize_ago(dt):
+    if not dt:
+        return "never"
+    from django.utils import timezone
+    secs = int((timezone.now() - dt).total_seconds())
+    if secs < 60:
+        return f"{secs}s ago"
+    if secs < 3600:
+        return f"{secs // 60}m ago"
+    if secs < 86400:
+        return f"{secs // 3600}h ago"
+    return f"{secs // 86400}d ago"
+
+
+def _serialize_workflow(w, with_detail=False):
+    latest = w.latest_run
+    nodes, edges = w.nodes, w.edges
+    if not nodes:  # derive a graph from legacy linear steps so the UI always has one
+        nodes, edges = _steps_to_graph(w.steps)
+    data = {
+        "id": w.id,
+        "name": w.name,
+        "description": w.description,
+        "project": w.project,
+        "trigger": w.trigger,
+        "trigger_config": w.trigger_config,
+        "status": w.status,
+        "steps": w.steps,
+        "nodes": nodes,
+        "edges": edges,
+        "step_count": w.step_count,
+        "created_by": w.created_by,
+        "ai_generated": w.ai_generated,
+        "runs": w.run_count,
+        "success_rate": w.success_rate,
+        "last_run": _humanize_ago(latest.created_at) if latest else "never",
+        "created_at": _iso(w.created_at),
+        "updated_at": _iso(w.updated_at),
+    }
+    if with_detail:
+        data["run_history"] = [
+            {
+                "id": r.id, "run_number": r.run_number, "status": r.status,
+                "trigger_source": r.trigger_source, "log": r.log,
+                "step_results": r.step_results,
+                "created_at": _iso(r.created_at), "finished_at": _iso(r.finished_at),
+            }
+            for r in w.runs.all()[:20]
+        ]
+    return data
+
+
+def _seed_workflows():
+    """Populate a few demo workflows (with back-dated run history) once."""
+    from .models import Workflow, WorkflowRun
+    from django.utils import timezone
+    import datetime, random
+
+    if Workflow.objects.exists():
+        return
+
+    seeds = [
+        {
+            "name": "Invoice Approval", "trigger": "Webhook", "status": "Active", "project": "FIN",
+            "description": "Parse incoming invoices, validate totals, route amounts over $5k for finance approval.",
+            "trigger_config": {"path": "/hooks/invoices"},
+            "steps": [
+                {"name": "Receive invoice webhook", "type": "trigger", "config": {"path": "/hooks/invoices"}},
+                {"name": "Extract invoice fields", "type": "ai", "config": {"task": "invoice_extract"}},
+                {"name": "Amount over $5,000?", "type": "condition", "config": {"field": "amount", "op": ">", "value": 5000}},
+                {"name": "Finance approval", "type": "approval", "config": {"approver": "Finance"}},
+                {"name": "Post to ERP", "type": "integration", "config": {"target": "n8n"}},
+            ],
+        },
+        {
+            "name": "Employee Onboarding", "trigger": "Schedule", "status": "Active", "project": "HR",
+            "description": "Each morning, provision accounts and send welcome material for new hires.",
+            "trigger_config": {"cron": "0 9 * * 1-5"},
+            "steps": [
+                {"name": "Daily 9am trigger", "type": "trigger", "config": {"cron": "0 9 * * 1-5"}},
+                {"name": "Fetch new hires", "type": "fetch", "config": {"source": "HRIS"}},
+                {"name": "Create IT accounts", "type": "integration", "config": {"target": "n8n"}},
+                {"name": "Email welcome pack", "type": "notify", "config": {"channel": "email"}},
+            ],
+        },
+        {
+            "name": "Contract Review", "trigger": "Event", "status": "Paused", "project": "LEGAL",
+            "description": "When a contract is uploaded, summarize it and flag risky clauses for legal review.",
+            "trigger_config": {"event": "document.uploaded"},
+            "steps": [
+                {"name": "On contract uploaded", "type": "trigger", "config": {"event": "document.uploaded"}},
+                {"name": "Summarize contract", "type": "ai", "config": {"task": "summarize"}},
+                {"name": "Flag risky clauses", "type": "ai", "config": {"task": "classify"}},
+                {"name": "Legal review", "type": "approval", "config": {"approver": "Legal"}},
+            ],
+        },
+        {
+            "name": "Lead Qualification", "trigger": "Webhook", "status": "Active", "project": "SALES",
+            "description": "Score inbound leads and notify sales reps when a hot lead arrives.",
+            "trigger_config": {"path": "/hooks/leads"},
+            "steps": [
+                {"name": "Receive lead webhook", "type": "trigger", "config": {"path": "/hooks/leads"}},
+                {"name": "Score lead with AI", "type": "ai", "config": {"task": "classify"}},
+                {"name": "Hot lead?", "type": "condition", "config": {"field": "score", "op": ">", "value": 80}},
+                {"name": "Notify sales rep", "type": "notify", "config": {"channel": "slack"}},
+                {"name": "Update CRM", "type": "update", "config": {"target": "CRM"}},
+            ],
+        },
+    ]
+
+    today = timezone.now().date()
+    for s in seeds:
+        w = Workflow.objects.create(
+            name=s["name"], description=s["description"], project=s["project"],
+            trigger=s["trigger"], trigger_config=s["trigger_config"],
+            steps=s["steps"], status=s["status"],
+        )
+        # Back-date a spread of runs across the last 14 days for real metrics.
+        n = 1
+        for day_offset in range(13, -1, -1):
+            day = today - datetime.timedelta(days=day_offset)
+            for _ in range(random.randint(0, 6)):
+                ok = random.random() > 0.07
+                run = WorkflowRun.objects.create(
+                    workflow=w, run_number=n,
+                    status="Succeeded" if ok else "Failed",
+                    trigger_source=s["trigger"],
+                    log=f"Run #{n}: executed {len(s['steps'])} step(s).",
+                    finished_at=timezone.now(),
+                )
+                ts = datetime.datetime.combine(day, datetime.time(random.randint(8, 18), random.randint(0, 59)))
+                WorkflowRun.objects.filter(id=run.id).update(created_at=ts, finished_at=ts)
+                n += 1
+
+
 @require_http_methods(["GET"])
 def automation(request):
+    from .models import Workflow, WorkflowRun
+    from django.utils import timezone
+    import datetime
+
+    _seed_workflows()
+
+    wfs = list(Workflow.objects.all())
+    active = [w for w in wfs if w.status == "Active"]
+
+    today = timezone.now().date()
+    runs_today = WorkflowRun.objects.filter(created_at__date=today).count()
+
+    done = WorkflowRun.objects.exclude(status__in=["Queued", "Running"])
+    total_done = done.count()
+    success_rate = round(done.filter(status="Succeeded").count() / total_done * 100, 1) if total_done else 0.0
+
+    chart = []
+    for i in range(13, -1, -1):
+        day = today - datetime.timedelta(days=i)
+        chart.append({
+            "day": day.strftime("%m/%d"),
+            "runs": WorkflowRun.objects.filter(created_at__date=day).count(),
+        })
+
     return JsonResponse({
-        "summary": {"active_workflows": 7, "runs_today": 143, "success_rate": 96.5, "docs_processed": 1240},
-        "workflows": [
-            {"id": 1, "name": "Invoice Approval", "trigger": "Webhook", "status": "Active", "last_run": "2m ago", "success_rate": 98.2, "runs": 432},
-            {"id": 2, "name": "Employee Onboarding", "trigger": "Schedule", "status": "Active", "last_run": "1h ago", "success_rate": 100.0, "runs": 89},
-            {"id": 3, "name": "Contract Review", "trigger": "Event", "status": "Paused", "last_run": "2d ago", "success_rate": 94.1, "runs": 51},
-            {"id": 4, "name": "Report Generation", "trigger": "Schedule", "status": "Active", "last_run": "30m ago", "success_rate": 99.0, "runs": 210},
-            {"id": 5, "name": "Lead Qualification", "trigger": "Webhook", "status": "Active", "last_run": "10m ago", "success_rate": 87.5, "runs": 178},
-        ],
+        "summary": {
+            "active_workflows": len(active),
+            "runs_today": runs_today,
+            "success_rate": success_rate,
+            "docs_processed": 1240,
+        },
+        "workflows": [_serialize_workflow(w) for w in wfs],
+        "step_library": STEP_LIBRARY,
         "doc_automations": [
-            {"name": "Invoice Parser", "type": "Invoice extract", "processed_count": 892, "status": "Active"},
-            {"name": "Contract Summarizer", "type": "Contract summarize", "processed_count": 314, "status": "Active"},
-            {"name": "Email Classifier", "type": "Email parse", "processed_count": 2140, "status": "Active"},
-            {"name": "Receipt Extractor", "type": "Invoice extract", "processed_count": 504, "status": "Active"},
+            {"id": 1, "name": "Invoice Parser", "type": "Invoice extract", "processed_count": 892, "status": "Active"},
+            {"id": 2, "name": "Contract Summarizer", "type": "Contract summarize", "processed_count": 314, "status": "Active"},
+            {"id": 3, "name": "Email Classifier", "type": "Email parse", "processed_count": 2140, "status": "Active"},
+            {"id": 4, "name": "Receipt Extractor", "type": "Invoice extract", "processed_count": 504, "status": "Active"},
         ],
         "approvals": [
             {"id": 1, "title": "Marketing Budget Q3", "requester": "Sarah M.", "stage": "Finance Review", "status": "Pending", "submitted": "2h ago"},
@@ -1128,11 +1706,295 @@ def automation(request):
             {"id": 4, "title": "Headcount Request", "requester": "Lisa K.", "stage": "HR Review", "status": "Rejected", "submitted": "2d ago"},
         ],
         "integrations": [
-            {"name": "n8n", "connected": True, "version": "1.38.2", "workflow_count": 24, "last_sync": "5m ago"},
-            {"name": "Apache Airflow", "connected": True, "version": "2.9.1", "dag_count": 12, "last_sync": "1h ago"},
+            {"id": 1, "name": "n8n", "connected": True, "version": "1.38.2", "workflow_count": 24, "last_sync": "5m ago"},
+            {"id": 2, "name": "Apache Airflow", "connected": True, "version": "2.9.1", "dag_count": 12, "last_sync": "1h ago"},
         ],
-        "runs_chart": [120, 98, 145, 167, 143, 188, 210, 176, 143, 165, 190, 143, 210, 178],
+        "runs_chart": chart,
     })
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def workflows(request):
+    from .models import Workflow
+
+    if request.method == "GET":
+        _seed_workflows()
+        return JsonResponse({
+            "workflows": [_serialize_workflow(w) for w in Workflow.objects.all()],
+            "step_library": STEP_LIBRARY,
+        })
+
+    data = json.loads(request.body or "{}")
+    name = (data.get("name") or "").strip()
+    if not name:
+        return JsonResponse({"error": "name is required"}, status=400)
+
+    trigger = data.get("trigger") if data.get("trigger") in _ALLOWED_TRIGGERS else "Manual"
+    nodes = _sanitize_nodes(data.get("nodes"))
+    edges = _sanitize_edges(data.get("edges"), nodes)
+    steps = _graph_to_steps(nodes, edges) if nodes else (data.get("steps") or [])
+    w = Workflow.objects.create(
+        name=name,
+        description=data.get("description", ""),
+        project=(data.get("project") or "").strip(),
+        trigger=trigger,
+        trigger_config=data.get("trigger_config") if isinstance(data.get("trigger_config"), dict) else {},
+        steps=steps,
+        nodes=nodes,
+        edges=edges,
+        status=data.get("status") if data.get("status") in {"Draft", "Active", "Paused"} else "Draft",
+        created_by=data.get("created_by", "Alex Johnson"),
+        ai_generated=bool(data.get("ai_generated", False)),
+    )
+    return JsonResponse(_serialize_workflow(w, with_detail=True), status=201)
+
+
+@csrf_exempt
+@require_http_methods(["GET", "PUT", "DELETE"])
+def workflow_detail(request, wf_id):
+    from .models import Workflow
+
+    try:
+        w = Workflow.objects.get(id=wf_id)
+    except Workflow.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    if request.method == "GET":
+        return JsonResponse(_serialize_workflow(w, with_detail=True))
+
+    if request.method == "PUT":
+        data = json.loads(request.body or "{}")
+        for field in ("name", "description", "project", "trigger", "trigger_config", "status"):
+            if field in data:
+                setattr(w, field, data[field])
+        if "nodes" in data or "edges" in data:
+            w.nodes = _sanitize_nodes(data.get("nodes", w.nodes))
+            w.edges = _sanitize_edges(data.get("edges", w.edges), w.nodes)
+            w.steps = _graph_to_steps(w.nodes, w.edges)
+        elif "steps" in data:
+            w.steps = data["steps"]
+        w.save()
+        return JsonResponse(_serialize_workflow(w, with_detail=True))
+
+    w.delete()
+    return JsonResponse({"deleted": True})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def workflow_toggle(request, wf_id):
+    """Activate <-> Pause a workflow."""
+    from .models import Workflow
+
+    try:
+        w = Workflow.objects.get(id=wf_id)
+    except Workflow.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    w.status = "Paused" if w.status == "Active" else "Active"
+    w.save(update_fields=["status", "updated_at"])
+    return JsonResponse(_serialize_workflow(w))
+
+
+def _serialize_workflow_run(r):
+    return {
+        "id": r.id,
+        "run_number": r.run_number,
+        "status": r.status,
+        "trigger_source": r.trigger_source,
+        "log": r.log,
+        "step_results": r.step_results,
+        "duration_ms": r.duration_ms,
+        "created_at": _iso(r.created_at),
+        "started_at": _iso(r.started_at),
+        "finished_at": _iso(r.finished_at),
+    }
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def workflow_run(request, wf_id):
+    """Queue a workflow execution. The run_workflow_worker picks it up and runs
+    the node graph asynchronously; the client polls workflow_run_detail."""
+    from .models import Workflow, WorkflowRun
+
+    try:
+        w = Workflow.objects.get(id=wf_id)
+    except Workflow.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    data = json.loads(request.body or "{}")
+    last = w.runs.order_by("-run_number").first()
+    run_number = (last.run_number + 1) if last else 1
+
+    run = WorkflowRun.objects.create(
+        workflow=w, run_number=run_number, status="Queued",
+        trigger_source=data.get("trigger_source") or "Manual",
+    )
+    return JsonResponse({
+        "run": _serialize_workflow_run(run),
+        "workflow": _serialize_workflow(w),
+    }, status=201)
+
+
+@require_http_methods(["GET"])
+def workflow_run_detail(request, wf_id, run_id):
+    """Full run state (log + step_results + timing) for live polling."""
+    from .models import WorkflowRun
+
+    try:
+        run = WorkflowRun.objects.get(id=run_id, workflow_id=wf_id)
+    except WorkflowRun.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+    return JsonResponse(_serialize_workflow_run(run))
+
+
+# --- AI workflow builder ---------------------------------------------------
+
+def _strip_code_fence(text):
+    t = (text or "").strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```[a-zA-Z]*\n?", "", t)
+        t = re.sub(r"\n?```$", "", t)
+    return t.strip()
+
+
+def _normalize_draft(draft):
+    """Sanitize a (possibly LLM-produced) draft into a safe workflow definition."""
+    trig = draft.get("trigger") if draft.get("trigger") in _ALLOWED_TRIGGERS else "Manual"
+    steps = []
+    for i, s in enumerate(draft.get("steps") or [], 1):
+        if not isinstance(s, dict):
+            s = {"name": str(s)}
+        stype = s.get("type") if s.get("type") in _ALLOWED_STEP_TYPES else "ai"
+        steps.append({
+            "name": (s.get("name") or stype.title())[:120],
+            "type": stype,
+            "config": s.get("config") if isinstance(s.get("config"), dict) else {},
+        })
+    nodes, edges = _steps_to_graph(steps)
+    return {
+        "name": (draft.get("name") or "New Workflow")[:200],
+        "description": (draft.get("description") or "")[:300],
+        "project": (draft.get("project") or "")[:80],
+        "trigger": trig,
+        "trigger_config": draft.get("trigger_config") if isinstance(draft.get("trigger_config"), dict) else {},
+        "steps": steps,
+        "nodes": nodes,
+        "edges": edges,
+        "ai_generated": True,
+        "source": draft.get("source", "llm"),
+    }
+
+
+def _ai_build_workflow_llm(description, key):
+    import anthropic
+    client = anthropic.Anthropic(api_key=key)
+    system = (
+        "You are a workflow architect for a business automation platform. "
+        "Given a plain-English description, output ONLY a JSON object with keys: "
+        "name (short title), description (one sentence), project (short uppercase tag or empty string), "
+        "trigger (one of Manual, Webhook, Schedule, Event), "
+        "trigger_config (object; for Schedule include a 'cron' field, for Event an 'event' field, else {}), "
+        "and steps (ordered array of objects with name, type, config). "
+        "type MUST be one of: trigger, fetch, ai, condition, approval, notify, integration, update. "
+        "Respond with raw JSON only — no prose, no markdown code fences."
+    )
+    msg = client.messages.create(
+        model="claude-sonnet-4-5",
+        max_tokens=1200,
+        system=system,
+        messages=[{"role": "user", "content": description}],
+    )
+    text = "".join(getattr(b, "text", "") for b in msg.content if getattr(b, "type", "") == "text")
+    draft = json.loads(_strip_code_fence(text))
+    draft["source"] = "llm"
+    return _normalize_draft(draft)
+
+
+def _heuristic_build_workflow(description):
+    d = description.lower()
+
+    trigger, tcfg = "Manual", {}
+    if any(k in d for k in ("every day", "daily", "each morning", "schedule", "weekly", "cron", "nightly", "9am", "every monday")):
+        trigger, tcfg = "Schedule", {"cron": "0 9 * * *"}
+    elif any(k in d for k in ("webhook", "incoming", "api call", "posts", "http request")):
+        trigger, tcfg = "Webhook", {"path": "/hooks/incoming"}
+    elif any(k in d for k in ("when ", "whenever", "uploaded", "created", "new ", "on receipt", "arrives")):
+        trigger, tcfg = "Event", {"event": "record.created"}
+
+    steps = [{"name": "Start", "type": "trigger", "config": tcfg}]
+    if any(k in d for k in ("invoice", "receipt", "extract", "parse", "document", "contract", "ocr", "read")):
+        steps.append({"name": "Extract data with AI", "type": "ai", "config": {"task": "extract"}})
+    if any(k in d for k in ("classify", "categor", "route", "triage", "label", "score", "sentiment")):
+        steps.append({"name": "Classify with AI", "type": "ai", "config": {"task": "classify"}})
+    if "summar" in d:
+        steps.append({"name": "Summarize with AI", "type": "ai", "config": {"task": "summarize"}})
+    if any(k in d for k in ("if ", "over ", "greater", "threshold", "more than", "exceeds", "above", "below", "hot lead")):
+        steps.append({"name": "Check condition", "type": "condition", "config": {}})
+    if any(k in d for k in ("approv", "review", "sign off", "manager", "finance", "legal")):
+        steps.append({"name": "Human approval", "type": "approval", "config": {"approver": "Manager"}})
+    if any(k in d for k in ("notify", "email", "slack", "alert", "send", "message")):
+        steps.append({"name": "Send notification", "type": "notify", "config": {"channel": "email"}})
+    if any(k in d for k in ("n8n", "airflow", "erp", "integration", "sync", "post to")):
+        steps.append({"name": "Call integration", "type": "integration", "config": {"target": "n8n"}})
+    if any(k in d for k in ("update", "save", "store", "record", "database", "crm")):
+        steps.append({"name": "Update record", "type": "update", "config": {}})
+    if len(steps) == 1:
+        steps.append({"name": "Process with AI", "type": "ai", "config": {}})
+
+    words = description.strip().split()
+    name = " ".join(words[:6]) or "New Workflow"
+    name = name[:1].upper() + name[1:]
+
+    project = ""
+    for tag, kws in (
+        ("HR", ["hr", "employee", "onboard", "payroll", "new hire"]),
+        ("FIN", ["invoice", "payment", "finance", "budget", "expense", "receipt"]),
+        ("LEGAL", ["contract", "legal", "nda", "compliance"]),
+        ("SALES", ["lead", "sales", "crm", "deal", "opportunity"]),
+        ("IT", ["access", "incident", "helpdesk", "provision"]),
+    ):
+        if any(k in d for k in kws):
+            project = tag
+            break
+
+    return _normalize_draft({
+        "name": name,
+        "description": description.strip()[:300],
+        "project": project,
+        "trigger": trigger,
+        "trigger_config": tcfg,
+        "steps": steps,
+        "source": "heuristic",
+    })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def workflow_ai_build(request):
+    """Turn a natural-language description into a draft workflow definition.
+
+    Uses Anthropic when ANTHROPIC_API_KEY is configured; otherwise falls back
+    to a deterministic heuristic so the demo works without a key.
+    """
+    data = json.loads(request.body or "{}")
+    description = (data.get("description") or "").strip()
+    if not description:
+        return JsonResponse({"error": "description is required"}, status=400)
+
+    key = getattr(django_settings, "ANTHROPIC_API_KEY", "")
+    draft = None
+    if key:
+        try:
+            draft = _ai_build_workflow_llm(description, key)
+        except Exception as exc:
+            logger.warning("AI workflow build via LLM failed, using heuristic: %s", exc)
+    if draft is None:
+        draft = _heuristic_build_workflow(description)
+
+    return JsonResponse(draft)
 
 
 # 3. document_ai
@@ -1556,16 +2418,16 @@ def document_delete(request, doc_id):
     return JsonResponse({"deleted": True})
 
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def knowledge_retrieve(request):
-    """Lexical retrieval over current-version chunks. Pluggable for embeddings."""
+def _retrieve_chunks(query, top_k=5):
+    """Lexical retrieval over current-version chunks. Pluggable for embeddings.
+
+    Worker-callable (no HTTP); returns the scored results list. ``knowledge_retrieve``
+    and ``workflow_runner`` both use this so RAG behaves identically everywhere.
+    """
     from .models import Document
-    data = json.loads(request.body or "{}")
-    query = (data.get("query") or "").strip()
-    top_k = int(data.get("top_k", 5))
+    query = (query or "").strip()
     if not query:
-        return JsonResponse({"results": [], "query": query})
+        return []
 
     q_terms = set(query.lower().split())
     scored = []
@@ -1590,7 +2452,19 @@ def knowledge_retrieve(request):
                 "score": round(score, 4),
             })
     scored.sort(key=lambda x: x["score"], reverse=True)
-    return JsonResponse({"query": query, "results": scored[:top_k]})
+    return scored[:top_k]
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def knowledge_retrieve(request):
+    """Lexical retrieval over current-version chunks. Pluggable for embeddings."""
+    data = json.loads(request.body or "{}")
+    query = (data.get("query") or "").strip()
+    top_k = int(data.get("top_k", 5))
+    if not query:
+        return JsonResponse({"results": [], "query": query})
+    return JsonResponse({"query": query, "results": _retrieve_chunks(query, top_k)})
 
 
 # =========================================================================

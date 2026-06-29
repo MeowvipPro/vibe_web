@@ -18,6 +18,10 @@ media/
 **/media/
 data/
 
+# Per-run agent sandbox clones
+sandboxes/
+**/sandboxes/
+
 # Local agent / editor state
 .claude/
 

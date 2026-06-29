@@ -23,6 +23,25 @@ MINIO_SECURE = os.getenv('MINIO_SECURE', 'false')
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
+# Tickets — autonomous Claude agent execution (run by the run_ticket_worker
+# management command). Runs only happen when ANTHROPIC_API_KEY is set; the
+# board works fully without it (runs just fail with a clear message).
+ANTHROPIC_API_KEY = os.getenv('ANTHROPIC_API_KEY', '')
+# Repo the agent clones into a throwaway sandbox per run (defaults to this app).
+TICKET_SANDBOX_REPO = os.getenv('TICKET_SANDBOX_REPO', str(BASE_DIR.parent))
+# Where per-run sandbox clones are created (gitignored).
+TICKET_SANDBOX_ROOT = os.getenv('TICKET_SANDBOX_ROOT', str(BASE_DIR / 'sandboxes'))
+TICKET_AGENT_MODEL = os.getenv('TICKET_AGENT_MODEL', 'claude-sonnet-4-6')
+TICKET_MAX_TURNS = int(os.getenv('TICKET_MAX_TURNS', '30'))
+TICKET_RUN_TIMEOUT = int(os.getenv('TICKET_RUN_TIMEOUT', '1800'))
+
+# Workflow execution engine (run by the run_workflow_worker management command).
+# AI nodes call Claude only when ANTHROPIC_API_KEY is set; without it the run
+# still completes and AI nodes are reported as "skipped".
+WORKFLOW_AGENT_MODEL = os.getenv('WORKFLOW_AGENT_MODEL', 'claude-sonnet-4-5')
+WORKFLOW_MAX_AI_TOKENS = int(os.getenv('WORKFLOW_MAX_AI_TOKENS', '1024'))
+WORKFLOW_RUN_TIMEOUT = int(os.getenv('WORKFLOW_RUN_TIMEOUT', '600'))
+
 # Allow large file uploads (50 MB in-memory threshold).
 FILE_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024
 DATA_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024
@@ -57,6 +76,9 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': SQLITE_PATH,
+        # Larger busy-timeout so the ticket worker + dev server can write
+        # concurrently without "database is locked" errors.
+        'OPTIONS': {'timeout': 20},
     }
 }
 

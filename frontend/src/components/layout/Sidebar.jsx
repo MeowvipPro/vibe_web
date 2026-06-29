@@ -4,7 +4,7 @@ import {
   LayoutDashboard, Bot, FolderOpen, BookOpen,
   Users, BarChart2, Settings2, ChevronLeft, ChevronRight, ChevronDown,
   Sparkles, ShieldCheck, Activity, Workflow, FileText, Eye,
-  FlaskConical, Plug, Lock, Package, Database
+  FlaskConical, Plug, Lock, Package, Database, KanbanSquare
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
 
@@ -31,6 +31,12 @@ const NAV_GROUPS = [
       { icon: BookOpen, label: 'Knowledge', to: '/knowledge' },
       { icon: Database, label: 'Datasets', to: '/datasets' },
       { icon: FlaskConical, label: 'LLMOps / MLOps', to: '/llmops' },
+    ]
+  },
+  {
+    id: 'engineering', label: 'Engineering',
+    items: [
+      { icon: KanbanSquare, label: 'Tickets', to: '/tickets' },
     ]
   },
   {

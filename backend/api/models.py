@@ -273,6 +273,127 @@ class DatasetVersion(models.Model):
         return f"{self.dataset.name} v{self.version}"
 
 
+class Ticket(models.Model):
+    """A Jira-like work item. When approved, an autonomous Claude agent runs it."""
+
+    TYPE_CHOICES = [
+        ("Task", "Task"),
+        ("Bug", "Bug"),
+        ("Feature", "Feature"),
+    ]
+    PRIORITY_CHOICES = [
+        ("Low", "Low"),
+        ("Medium", "Medium"),
+        ("High", "High"),
+        ("Urgent", "Urgent"),
+    ]
+    STATUS_CHOICES = [
+        ("Open", "Open"),
+        ("Approved", "Approved"),
+        ("Running", "Running"),
+        ("Review", "Review"),
+        ("Done", "Done"),
+        ("Failed", "Failed"),
+        ("Cancelled", "Cancelled"),
+    ]
+
+    title = models.CharField(max_length=255)
+    description = models.TextField(blank=True, default="")  # the work request / agent prompt
+    project = models.CharField(max_length=80, blank=True, default="")  # e.g. "HR", "ENG"
+    repo = models.CharField(max_length=512, blank=True, default="")    # target repo (auto-detected)
+    type = models.CharField(max_length=20, choices=TYPE_CHOICES, default="Task")
+    priority = models.CharField(max_length=20, choices=PRIORITY_CHOICES, default="Medium")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Open")
+    reporter = models.CharField(max_length=120, default="Alex Johnson")
+    assignee = models.CharField(max_length=120, default="Claude")
+    labels = models.JSONField(default=list, blank=True)
+    auto_run = models.BooleanField(default=True)
+    approved_by = models.CharField(max_length=120, blank=True, default="")
+    approved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+    def __str__(self):
+        return f"#{self.id} {self.title}"
+
+    @property
+    def comment_count(self):
+        return self.comments.count()
+
+    @property
+    def run_count(self):
+        return self.runs.count()
+
+    @property
+    def latest_run(self):
+        return self.runs.order_by("-run_number").first()
+
+
+class TicketComment(models.Model):
+    """A comment on a ticket. Agent run summaries can also be posted here."""
+
+    ticket = models.ForeignKey(Ticket, related_name="comments", on_delete=models.CASCADE)
+    author = models.CharField(max_length=120, default="Alex Johnson")
+    body = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+
+    def __str__(self):
+        return f"{self.ticket_id}:{self.author}"
+
+
+class TicketRun(models.Model):
+    """An immutable record of one autonomous agent execution of a ticket."""
+
+    STATUS_CHOICES = [
+        ("Queued", "Queued"),
+        ("Running", "Running"),
+        ("Succeeded", "Succeeded"),
+        ("Failed", "Failed"),
+        ("Cancelled", "Cancelled"),
+    ]
+
+    ticket = models.ForeignKey(Ticket, related_name="runs", on_delete=models.CASCADE)
+    run_number = models.PositiveIntegerField()
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Queued")
+    engine = models.CharField(max_length=60, default="claude-agent-sdk")
+    model = models.CharField(max_length=120, blank=True, default="")
+    base_repo = models.CharField(max_length=1024, blank=True, default="")
+    workspace_path = models.CharField(max_length=1024, blank=True, default="")
+    prompt = models.TextField(blank=True, default="")
+    log = models.TextField(blank=True, default="")
+    result_summary = models.TextField(blank=True, default="")
+    diff = models.TextField(blank=True, default="")
+    files_changed = models.JSONField(default=list, blank=True)
+    commands_run = models.JSONField(default=list, blank=True)
+    num_turns = models.PositiveIntegerField(default=0)
+    error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        unique_together = ("ticket", "run_number")
+        ordering = ["-run_number"]
+
+    def __str__(self):
+        return f"{self.ticket_id} run#{self.run_number} ({self.status})"
+
+    @property
+    def duration_ms(self):
+        if self.started_at and self.finished_at:
+            try:
+                return round((self.finished_at - self.started_at).total_seconds() * 1000)
+            except Exception:
+                return None
+        return None
+
+
 class ChatMessage(models.Model):
     """A single turn in a Conversation. The ordered set forms the model's memory."""
 
@@ -296,3 +417,105 @@ class ChatMessage(models.Model):
 
     def __str__(self):
         return f"{self.conversation_id}:{self.role}"
+
+
+class Workflow(models.Model):
+    """A business-automation workflow, configured by users (no-code) or the AI builder.
+
+    The ordered ``steps`` describe what the automation does; ``trigger`` and
+    ``trigger_config`` describe when it fires. Executions are recorded as
+    WorkflowRun rows so success-rate / run-count metrics are real, not mocked.
+    """
+
+    TRIGGER_CHOICES = [
+        ("Manual", "Manual"),
+        ("Webhook", "Webhook"),
+        ("Schedule", "Schedule"),
+        ("Event", "Event"),
+    ]
+    STATUS_CHOICES = [
+        ("Draft", "Draft"),
+        ("Active", "Active"),
+        ("Paused", "Paused"),
+    ]
+
+    name = models.CharField(max_length=200)
+    description = models.TextField(blank=True, default="")
+    project = models.CharField(max_length=80, blank=True, default="")  # e.g. "HR", "FIN"
+    trigger = models.CharField(max_length=20, choices=TRIGGER_CHOICES, default="Manual")
+    trigger_config = models.JSONField(default=dict, blank=True)  # {"cron": ...} / {"event": ...}
+    steps = models.JSONField(default=list, blank=True)  # legacy linear [{"name","type","config"}]
+    nodes = models.JSONField(default=list, blank=True)  # graph: [{"id","type","name","config","x","y"}]
+    edges = models.JSONField(default=list, blank=True)  # graph: [{"id","source","target","label"}]
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Draft")
+    created_by = models.CharField(max_length=120, blank=True, default="Alex Johnson")
+    ai_generated = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def step_count(self):
+        return len(self.nodes or self.steps or [])
+
+    @property
+    def node_count(self):
+        return len(self.nodes or [])
+
+    @property
+    def run_count(self):
+        return self.runs.count()
+
+    @property
+    def success_rate(self):
+        done = self.runs.exclude(status__in=["Queued", "Running"])
+        total = done.count()
+        if not total:
+            return 0.0
+        return round(done.filter(status="Succeeded").count() / total * 100, 1)
+
+    @property
+    def latest_run(self):
+        return self.runs.order_by("-run_number").first()
+
+
+class WorkflowRun(models.Model):
+    """An immutable record of one execution of a Workflow."""
+
+    STATUS_CHOICES = [
+        ("Queued", "Queued"),
+        ("Running", "Running"),
+        ("Succeeded", "Succeeded"),
+        ("Failed", "Failed"),
+    ]
+
+    workflow = models.ForeignKey(Workflow, related_name="runs", on_delete=models.CASCADE)
+    run_number = models.PositiveIntegerField()
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Queued")
+    trigger_source = models.CharField(max_length=60, default="Manual")
+    log = models.TextField(blank=True, default="")
+    step_results = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        unique_together = ("workflow", "run_number")
+        ordering = ["-run_number"]
+
+    def __str__(self):
+        return f"{self.workflow_id} run#{self.run_number} ({self.status})"
+
+    @property
+    def duration_ms(self):
+        if self.started_at and self.finished_at:
+            try:
+                return round((self.finished_at - self.started_at).total_seconds() * 1000)
+            except Exception:
+                return None
+        return None

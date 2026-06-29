@@ -21,6 +21,7 @@ import Vision from './pages/Vision'
 import LLMOps from './pages/LLMOps'
 import Governance from './pages/Governance'
 import MCPConfig from './pages/MCPConfig'
+import Tickets from './pages/Tickets'
 import SkillsPlugin from './pages/SkillsPlugin'
 import Monitoring from './pages/Monitoring'
 import Users from './pages/Users'
@@ -58,6 +59,7 @@ export default function App() {
               <Route path="/vision" element={<Vision toast={toast} />} />
               <Route path="/llmops" element={<LLMOps toast={toast} />} />
               <Route path="/governance" element={<Governance toast={toast} />} />
+              <Route path="/tickets" element={<Tickets toast={toast} />} />
               <Route path="/mcp" element={<MCPConfig toast={toast} />} />
               <Route path="/skills" element={<SkillsPlugin toast={toast} />} />
               <Route path="*" element={<NotFound />} />

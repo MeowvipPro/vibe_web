@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react'
 import {
   Workflow, Zap, FileText, CheckSquare, Settings,
-  LayoutGrid, Mail, Loader2,
+  LayoutGrid, Mail, Loader2, Plus, Sparkles, Play,
+  Pencil, Trash2,
 } from 'lucide-react'
 import Badge from '../components/ui/Badge'
 import StatsCard from '../components/ui/StatsCard'
 import DataTable from '../components/ui/DataTable'
+import Modal from '../components/ui/Modal'
 import AreaChartWidget from '../components/charts/AreaChartWidget'
+import WorkflowBuilder, { WorkflowGraph } from '../components/automation/WorkflowBuilder'
 import { api } from '../lib/api'
 import { cn, formatNumber } from '../lib/utils'
 
@@ -26,22 +29,169 @@ function Toggle({ checked, onChange }) {
   )
 }
 
+const inputCls = 'w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-violet-500'
+
+// --- The AI assistant: describe in plain English -> draft workflow ----------
+function AIAssistant({ open, onClose, onDraft, toast }) {
+  const [desc, setDesc] = useState('')
+  const [loading, setLoading] = useState(false)
+
+  useEffect(() => { if (open) setDesc('') }, [open])
+
+  const examples = [
+    'Every morning, fetch new invoices, extract totals, and send any over $5,000 to finance for approval.',
+    'When a contract is uploaded, summarize it, flag risky clauses, and route it to legal review.',
+    'Score inbound leads with AI and notify the sales rep on Slack when a hot lead arrives.',
+  ]
+
+  const generate = async () => {
+    if (!desc.trim()) { toast?.({ title: 'Describe the automation first', type: 'error' }); return }
+    setLoading(true)
+    try {
+      const draft = await api.post('/workflows/ai-build/', { description: desc.trim() })
+      onDraft(draft)
+      onClose()
+    } catch {
+      toast?.({ title: 'Error', description: 'Failed to generate workflow.', type: 'error' })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <Modal open={open} onClose={onClose} size="lg"
+      title={<span className="flex items-center gap-2"><Sparkles className="w-4 h-4 text-fuchsia-400" /> AI Workflow Builder</span>}>
+      <div className="space-y-4">
+        <p className="text-sm text-gray-400">
+          Describe what you want to automate in plain English. The assistant drafts the trigger and steps — you review before saving.
+        </p>
+        <textarea rows={4} className={inputCls} value={desc}
+          placeholder="e.g. When a new support email arrives, classify it, and if it's urgent notify the on-call engineer."
+          onChange={e => setDesc(e.target.value)} />
+        <div>
+          <p className="text-xs text-gray-500 mb-2">Try an example:</p>
+          <div className="space-y-1.5">
+            {examples.map((ex, i) => (
+              <button key={i} onClick={() => setDesc(ex)}
+                className="block w-full text-left text-xs text-gray-400 hover:text-violet-300 bg-gray-800/60 hover:bg-gray-800 border border-gray-700/50 rounded-lg px-3 py-2 transition-all">
+                {ex}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="flex justify-end gap-2 mt-5 pt-4 border-t border-gray-700/50">
+        <button onClick={onClose} className="px-4 py-2 text-sm text-gray-400 hover:text-white transition-all">Cancel</button>
+        <button onClick={generate} disabled={loading}
+          className="flex items-center gap-2 px-4 py-2 text-sm font-medium bg-fuchsia-600 hover:bg-fuchsia-500 disabled:opacity-60 text-white rounded-lg transition-all">
+          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+          Generate draft
+        </button>
+      </div>
+    </Modal>
+  )
+}
+
+const STATUS_TONE = {
+  Queued: 'text-gray-400', Running: 'text-blue-400',
+  Succeeded: 'text-emerald-400', Failed: 'text-rose-400',
+}
+const STEP_MARK = { ok: '✓', skipped: '⏭', error: '✗' }
+const STEP_TONE = { ok: 'text-emerald-400', skipped: 'text-amber-400', error: 'text-rose-400' }
+
+// --- Live run viewer: polls the run while it executes ----------------------
+function RunModal({ open, onClose, workflow, initialRun, onFinished }) {
+  const [run, setRun] = useState(initialRun)
+
+  useEffect(() => { setRun(initialRun) }, [initialRun])
+
+  useEffect(() => {
+    if (!open || !run) return
+    if (run.status !== 'Queued' && run.status !== 'Running') return
+    let active = true
+    const tick = async () => {
+      try {
+        const fresh = await api.get(`/workflows/${workflow.id}/runs/${run.id}/`)
+        if (!active) return
+        setRun(fresh)
+        if (fresh.status !== 'Queued' && fresh.status !== 'Running') onFinished?.()
+      } catch { /* keep last state */ }
+    }
+    const t = setInterval(tick, 2000)
+    return () => { active = false; clearInterval(t) }
+  }, [open, run?.id, run?.status, workflow?.id])
+
+  if (!run) return null
+  const steps = run.step_results || []
+
+  return (
+    <Modal open={open} onClose={onClose} size="lg"
+      title={<span className="flex items-center gap-2"><Play className="w-4 h-4 text-emerald-400" /> {workflow?.name} — run #{run.run_number}</span>}>
+      <div className="space-y-4">
+        <div className="flex items-center gap-3 text-sm">
+          <span className={cn('font-medium flex items-center gap-1.5', STATUS_TONE[run.status] || 'text-gray-300')}>
+            {(run.status === 'Queued' || run.status === 'Running') && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            {run.status}
+          </span>
+          {run.duration_ms != null && <span className="text-gray-500">{run.duration_ms} ms</span>}
+        </div>
+
+        {steps.length > 0 && (
+          <div className="space-y-1.5">
+            {steps.map((s) => (
+              <div key={s.step} className="flex items-start gap-2 text-sm bg-gray-800/50 border border-gray-700/40 rounded-lg px-3 py-2">
+                <span className={cn('font-mono', STEP_TONE[s.status] || 'text-gray-400')}>{STEP_MARK[s.status] || '·'}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-white">{s.name}</span>
+                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-gray-700/60 text-gray-300">{s.type}</span>
+                    {s.layer === 'ai' && <Sparkles className="w-3 h-3 text-fuchsia-400" />}
+                    {s.ms != null && <span className="text-[11px] text-gray-500">{s.ms} ms</span>}
+                  </div>
+                  {s.output && <p className="text-xs text-gray-400 mt-0.5 whitespace-pre-wrap break-words">{s.output}</p>}
+                  {s.detail && <p className="text-[11px] text-gray-600 mt-0.5">{s.detail}</p>}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {run.log && (
+          <div>
+            <p className="text-xs text-gray-500 mb-1">Log</p>
+            <pre className="text-xs font-mono text-gray-400 bg-gray-950 border border-gray-800 rounded-lg p-3 max-h-48 overflow-auto whitespace-pre-wrap">{run.log}</pre>
+          </div>
+        )}
+      </div>
+      <div className="flex justify-end mt-5 pt-4 border-t border-gray-700/50">
+        <button onClick={onClose} className="px-4 py-2 text-sm text-gray-400 hover:text-white transition-all">Close</button>
+      </div>
+    </Modal>
+  )
+}
+
 export default function Automation({ toast }) {
   const [tab, setTab] = useState('overview')
   const [data, setData] = useState(null)
   const [workflows, setWorkflows] = useState([])
+  const [stepLibrary, setStepLibrary] = useState([])
   const [approvals, setApprovals] = useState([])
+  const [builderOpen, setBuilderOpen] = useState(false)
+  const [builderInitial, setBuilderInitial] = useState(null)
+  const [aiOpen, setAiOpen] = useState(false)
+  const [runView, setRunView] = useState(null)  // { workflow, run }
 
-  useEffect(() => {
+  const load = () => {
     api.get('/automation/')
-      .catch(() => toast?.({ title: 'Error', description: 'Failed to load automation data.', type: 'error' }))
       .then(d => {
-        if (!d) return
         setData(d)
         setWorkflows(d.workflows)
+        setStepLibrary(d.step_library || [])
         setApprovals(d.approvals)
       })
-  }, [])
+      .catch(() => toast?.({ title: 'Error', description: 'Failed to load automation data.', type: 'error' }))
+  }
+  useEffect(() => { load() }, [])
 
   if (!data) return (
     <div className="flex items-center justify-center h-64 text-gray-500 gap-2">
@@ -49,11 +199,43 @@ export default function Automation({ toast }) {
     </div>
   )
 
-  const toggleWorkflow = (id) => {
-    const w = workflows.find(x => x.id === id)
+  const openCreate = () => { setBuilderInitial(null); setBuilderOpen(true) }
+  const openEdit = (w) => { setBuilderInitial({ ...w }); setBuilderOpen(true) }
+  const onDraft = (draft) => { setBuilderInitial(draft); setBuilderOpen(true) }
+
+  const onSaved = () => load()
+
+  const toggleWorkflow = async (w) => {
     const wasActive = w.status === 'Active'
-    setWorkflows(prev => prev.map(x => x.id === id ? { ...x, status: wasActive ? 'Paused' : 'Active' } : x))
-    toast?.({ title: `${w.name} ${wasActive ? 'paused' : 'activated'}`, type: 'info' })
+    setWorkflows(prev => prev.map(x => x.id === w.id ? { ...x, status: wasActive ? 'Paused' : 'Active' } : x))
+    try {
+      await api.post(`/workflows/${w.id}/toggle/`)
+      toast?.({ title: `${w.name} ${wasActive ? 'paused' : 'activated'}`, type: 'info' })
+    } catch {
+      load()
+      toast?.({ title: 'Error', description: 'Failed to update workflow.', type: 'error' })
+    }
+  }
+
+  const runWorkflow = async (w) => {
+    try {
+      const res = await api.post(`/workflows/${w.id}/run/`)
+      setRunView({ workflow: w, run: res.run })
+      toast?.({ title: `Queued ${w.name}`, description: 'Worker is executing the run.', type: 'info' })
+    } catch {
+      toast?.({ title: 'Error', description: 'Failed to run workflow.', type: 'error' })
+    }
+  }
+
+  const deleteWorkflow = async (w) => {
+    if (!window.confirm(`Delete workflow "${w.name}"?`)) return
+    try {
+      await api.del(`/workflows/${w.id}/`)
+      toast?.({ title: `Deleted ${w.name}`, type: 'info' })
+      load()
+    } catch {
+      toast?.({ title: 'Error', description: 'Failed to delete workflow.', type: 'error' })
+    }
   }
 
   const approveRow = (id) => {
@@ -99,7 +281,7 @@ export default function Automation({ toast }) {
           </div>
 
           <div className="bg-gray-900 border border-gray-700/50 rounded-xl p-5">
-            <h3 className="text-sm font-semibold text-white mb-4">Automation Runs</h3>
+            <h3 className="text-sm font-semibold text-white mb-4">Automation Runs (last 14 days)</h3>
             <AreaChartWidget data={chartData} dataKey="runs" label="Runs" />
           </div>
         </div>
@@ -107,23 +289,69 @@ export default function Automation({ toast }) {
 
       {/* Workflows */}
       {tab === 'workflows' && (
-        <DataTable
-          columns={[
-            { key: 'name',    label: 'Name',         render: (val) => <span className="text-white font-medium">{val}</span> },
-            { key: 'trigger', label: 'Trigger',      render: (val) => <Badge label={val} /> },
-            { key: 'status',  label: 'Status',       render: (val, row) => (
-              <div className="flex items-center gap-2">
-                <Badge label={val} />
-                <Toggle checked={val === 'Active'} onChange={() => toggleWorkflow(row.id)} />
-              </div>
-            )},
-            { key: 'last_run',     label: 'Last Run',      className: 'text-gray-400 whitespace-nowrap' },
-            { key: 'success_rate', label: 'Success Rate',  render: (val) => <span className="text-gray-300">{val}%</span> },
-            { key: 'runs',         label: 'Runs',          className: 'text-gray-400' },
-          ]}
-          data={workflows}
-          emptyMessage="No workflows found."
-        />
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <p className="text-sm text-gray-500">{workflows.length} workflow{workflows.length === 1 ? '' : 's'} configured</p>
+            <div className="flex items-center gap-2">
+              <button onClick={() => setAiOpen(true)}
+                className="flex items-center gap-2 px-3.5 py-2 text-sm font-medium bg-fuchsia-600/90 hover:bg-fuchsia-500 text-white rounded-lg transition-all">
+                <Sparkles className="w-4 h-4" /> Build with AI
+              </button>
+              <button onClick={openCreate}
+                className="flex items-center gap-2 px-3.5 py-2 text-sm font-medium bg-violet-600 hover:bg-violet-500 text-white rounded-lg transition-all">
+                <Plus className="w-4 h-4" /> New Workflow
+              </button>
+            </div>
+          </div>
+
+          {workflows.length === 0 ? (
+            <div className="bg-gray-900 border border-gray-700/50 rounded-xl p-10 text-center text-gray-500 text-sm">
+              No workflows yet — create one or build with AI.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+              {workflows.map(w => (
+                <div key={w.id} className="bg-gray-900 border border-gray-700/50 rounded-xl overflow-hidden flex flex-col">
+                  <div className="flex items-start justify-between gap-2 p-4 pb-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-white font-medium truncate">{w.name}</span>
+                        {w.project && <span className="text-[11px] px-1.5 py-0.5 bg-violet-600/15 text-violet-300 rounded font-medium uppercase tracking-wide">{w.project}</span>}
+                        {w.ai_generated && <Sparkles className="w-3 h-3 text-fuchsia-400" />}
+                      </div>
+                      <div className="flex items-center gap-2 mt-1.5 text-xs text-gray-500 flex-wrap">
+                        <Badge label={w.trigger} />
+                        <span>{w.step_count} node{w.step_count === 1 ? '' : 's'}</span>
+                        <span>·</span><span>{w.runs} runs</span>
+                        <span>·</span><span>{w.success_rate}% ok</span>
+                        <span>·</span><span>{w.last_run}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 flex-shrink-0">
+                      <Toggle checked={w.status === 'Active'} onChange={() => toggleWorkflow(w)} />
+                      <button onClick={() => runWorkflow(w)} title="Run now"
+                        className="p-1.5 text-gray-400 hover:text-emerald-400 hover:bg-gray-800 rounded-lg transition-all"><Play className="w-3.5 h-3.5" /></button>
+                      <button onClick={() => openEdit(w)} title="Edit graph"
+                        className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg transition-all"><Pencil className="w-3.5 h-3.5" /></button>
+                      <button onClick={() => deleteWorkflow(w)} title="Delete"
+                        className="p-1.5 text-gray-400 hover:text-rose-400 hover:bg-gray-800 rounded-lg transition-all"><Trash2 className="w-3.5 h-3.5" /></button>
+                    </div>
+                  </div>
+                  {/* node->edge graph preview */}
+                  <button onClick={() => openEdit(w)}
+                    className="relative h-40 bg-[radial-gradient(circle,#1f2937_1px,transparent_1px)] [background-size:18px_18px] border-t border-gray-800 overflow-hidden text-left">
+                    <div className="absolute inset-0 overflow-hidden p-2">
+                      <WorkflowGraph nodes={w.nodes || []} edges={w.edges || []} scale={0.62} />
+                    </div>
+                    {(!w.nodes || w.nodes.length === 0) && (
+                      <span className="absolute inset-0 flex items-center justify-center text-xs text-gray-600">No nodes — click to build</span>
+                    )}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       )}
 
       {/* Email & Documents */}
@@ -200,6 +428,23 @@ export default function Automation({ toast }) {
           ))}
         </div>
       )}
+
+      {builderOpen && (
+        <WorkflowBuilder
+          initial={builderInitial}
+          onClose={() => setBuilderOpen(false)}
+          onSaved={onSaved} toast={toast}
+        />
+      )}
+      <AIAssistant
+        open={aiOpen} onClose={() => setAiOpen(false)}
+        onDraft={onDraft} toast={toast}
+      />
+      <RunModal
+        open={!!runView} onClose={() => setRunView(null)}
+        workflow={runView?.workflow} initialRun={runView?.run}
+        onFinished={load}
+      />
     </div>
   )
 }
